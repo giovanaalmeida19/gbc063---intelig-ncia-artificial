@@ -70,7 +70,7 @@ def draw_towers(ax, env, info, title):
         ax.scatter(*t.pos, s=60 + 240 * t.pops / vmax, color=color, zorder=3)
         ax.annotate(str(order), t.pos, color="white", fontsize=8, ha="center", va="center",
                     fontweight="bold", zorder=4)
-        ax.annotate(f"{t.pops}", t.pos, xytext=(0, -14), textcoords="offset points",
+        ax.annotate(f"{'-'.join(map(str, t.levels))} · {t.pops}", t.pos, xytext=(0, -14), textcoords="offset points",
                     fontsize=7, ha="center", zorder=4)
     status = "VENCEU" if info["won"] else f"perdeu na wave {info['wave']}"
     ax.set_title(f"{title}\n{status} · vidas {info['lives']}", fontsize=10)
@@ -99,7 +99,7 @@ def main():
         ax.axis("off")
 
     fig.suptitle("Agente DQN no Bloons TD 6  (torres: número = ordem de colocação, "
-                 "abaixo = camadas estouradas)", fontsize=12)
+                 "abaixo = evoluções · camadas estouradas)", fontsize=12)
     fig.tight_layout(rect=(0, 0, 1, 0.96))
     fig.savefig(OUT, dpi=130)
     print(f"Figura salva em {OUT}")

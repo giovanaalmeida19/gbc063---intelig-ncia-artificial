@@ -2,21 +2,25 @@
 BloonsEnv — o jogo (game.py) visto como um MDP para o agente.
 
 Estado (vetor em [0, 1]):
-    dinheiro, vidas, wave, torres usadas,
+    dinheiro (linear e log), vidas, wave, torres usadas,
     "pode comprar?" para cada tipo de torre,
-    grid[t, k] = 1 se há uma torre do tipo t na posição k
+    grid[t, k]   = 1 se há uma torre do tipo t na posição k
+    levels[k, p] = tier do caminho p da torre na posição k (/5)
+    up_ok[k, p]  = 1 se dá para evoluir esse caminho agora (crosspath e dinheiro)
 
-Ações (1 + T*K):
-    0              -> iniciar a próxima wave
-    1 + t*K + k    -> colocar uma torre do tipo t na posição k
+Ações (1 + T*K + 3*K):
+    0                  -> iniciar a próxima wave
+    1 + t*K + k        -> colocar uma torre do tipo t na posição k
+    1 + T*K + 3*k + p  -> evoluir o caminho p (0, 1, 2) da torre na posição k
 
 Recompensa:
     ao fim de cada wave: -(vidas perdidas / vidas iniciais)
     ao vencer:           +WIN_REWARD
-    colocar torre:       0  (o valor dela aparece nas waves seguintes)
+    colocar/evoluir:     0  (o valor aparece nas waves seguintes)
 
-Ações inválidas (posição ocupada, sem dinheiro, limite de torres) não são
-permitidas: o agente escolhe só entre as ações de valid_action_mask().
+Ações inválidas (posição ocupada, sem dinheiro, limite de torres, crosspath
+proibido, tier 5 já comprado) não são permitidas: o agente escolhe só entre
+as ações de valid_action_mask().
 """
 import gymnasium as gym
 import numpy as np
@@ -24,8 +28,12 @@ from gymnasium import spaces
 
 from config.rules import MAX_TOWERS, START_CASH, START_LIVES, WAVE_BONUS, WIN_REWARD
 from config.towers import TOWERS
+from config.upgrades import MAX_TIER, can_upgrade, upgrade_cost
 from config.waves import WAVES
 from game import CANDIDATES, Tower, simulate_wave
+
+N_PATHS = 3
+CASH_LOG_SCALE = np.log1p(60_000)       # ~ preço de um tier 5
 
 
 class BloonsEnv(gym.Env):
@@ -33,8 +41,9 @@ class BloonsEnv(gym.Env):
         super().__init__()
         self.K = len(CANDIDATES)        # posições candidatas
         self.T = len(TOWERS)            # tipos de torre
-        self.action_space = spaces.Discrete(1 + self.T * self.K)
-        n_obs = 4 + self.T + self.T * self.K
+        self.upgrade_offset = 1 + self.T * self.K
+        self.action_space = spaces.Discrete(self.upgrade_offset + N_PATHS * self.K)
+        n_obs = 5 + self.T + self.T * self.K + 2 * N_PATHS * self.K
         self.observation_space = spaces.Box(0.0, 1.0, shape=(n_obs,), dtype=np.float32)
 
     # ------------------------------------------------------------------ #
@@ -44,6 +53,7 @@ class BloonsEnv(gym.Env):
         self.lives = START_LIVES
         self.wave = 0                                   # waves já jogadas
         self.towers = []
+        self.at = {}                                    # posição -> Tower
         self.grid = np.zeros((self.T, self.K), dtype=bool)
         return self._obs(), self._info()
 
@@ -51,11 +61,19 @@ class BloonsEnv(gym.Env):
         if action == 0:
             return self._play_wave()
 
-        t, k = self.decode(action)
-        assert self.valid_action_mask()[action], f"ação inválida: {TOWERS[t].name}@{k}"
-        self.cash -= TOWERS[t].cost
-        self.grid[t, k] = True
-        self.towers.append(Tower(t, TOWERS[t], k, CANDIDATES[k]))
+        assert self.valid_action_mask()[action], f"ação inválida: {self.describe_action(action)}"
+        if action >= self.upgrade_offset:
+            k, p = self.decode_upgrade(action)
+            tower = self.at[k]
+            self.cash -= upgrade_cost(tower.base.name, tower.levels, p)
+            tower.upgrade(p)
+        else:
+            t, k = self.decode(action)
+            self.cash -= TOWERS[t].cost
+            self.grid[t, k] = True
+            tower = Tower(t, TOWERS[t], k, CANDIDATES[k])
+            self.towers.append(tower)
+            self.at[k] = tower
         return self._obs(), 0.0, False, False, self._info()
 
     def _play_wave(self):
@@ -74,11 +92,35 @@ class BloonsEnv(gym.Env):
 
     # ------------------------------------------------------------------ #
     def decode(self, action):
-        """Ação > 0 -> (tipo de torre, posição)."""
+        """Ação de colocar -> (tipo de torre, posição)."""
         return divmod(action - 1, self.K)
 
     def encode(self, t, k):
         return 1 + t * self.K + k
+
+    def decode_upgrade(self, action):
+        """Ação de evoluir -> (posição, caminho)."""
+        return divmod(action - self.upgrade_offset, N_PATHS)
+
+    def encode_upgrade(self, k, p):
+        return self.upgrade_offset + N_PATHS * k + p
+
+    def describe_action(self, action):
+        if action == 0:
+            return "iniciar wave"
+        if action >= self.upgrade_offset:
+            k, p = self.decode_upgrade(action)
+            return f"evoluir caminho {p + 1} da posição {k + 1}"
+        t, k = self.decode(action)
+        return f"colocar {TOWERS[t].name} na posição {k + 1}"
+
+    def _upgrade_ok(self):
+        ok = np.zeros((self.K, N_PATHS), dtype=bool)
+        for k, tower in self.at.items():
+            for p in range(N_PATHS):
+                if can_upgrade(tower.levels, p):
+                    ok[k, p] = self.cash >= upgrade_cost(tower.base.name, tower.levels, p)
+        return ok
 
     def valid_action_mask(self):
         mask = np.zeros(self.action_space.n, dtype=bool)
@@ -88,13 +130,18 @@ class BloonsEnv(gym.Env):
             for t, tower in enumerate(TOWERS):
                 if self.cash >= tower.cost:
                     mask[1 + t * self.K: 1 + (t + 1) * self.K] = free
+        mask[self.upgrade_offset:] = self._upgrade_ok().ravel()
         return mask
 
     def _obs(self):
-        glob = [min(self.cash / 2000, 1.0), self.lives / START_LIVES,
-                self.wave / len(WAVES), len(self.towers) / MAX_TOWERS]
+        levels = np.zeros((self.K, N_PATHS), dtype=np.float32)
+        for k, tower in self.at.items():
+            levels[k] = np.array(tower.levels) / MAX_TIER
+        glob = [min(self.cash / 2000, 1.0), min(np.log1p(self.cash) / CASH_LOG_SCALE, 1.0),
+                self.lives / START_LIVES, self.wave / len(WAVES), len(self.towers) / MAX_TOWERS]
         can_buy = [float(self.cash >= t.cost) for t in TOWERS]
-        return np.concatenate([glob, can_buy, self.grid.ravel()]).astype(np.float32)
+        return np.concatenate([glob, can_buy, self.grid.ravel(), levels.ravel(),
+                               self._upgrade_ok().ravel()]).astype(np.float32)
 
     def _info(self, **extra):
         return {"cash": self.cash, "lives": self.lives, "wave": self.wave,

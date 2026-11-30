@@ -1,5 +1,5 @@
 """
-Treina o DQN.  Uso:  py train.py
+Treina o DQN.  Uso:  py train.py [seed]
 
 O ciclo de cada passo:
     1. o agente olha o estado e escolhe uma ação (ε-greedy)
@@ -12,10 +12,12 @@ Saídas em runs/:
     log.csv        uma linha por episódio (curva de aprendizado)
     dqn_best.pt    rede que foi melhor nas avaliações periódicas
     dqn_final.pt   rede no fim do treino
+    dqn_step<N>.pt checkpoints a cada CHECKPOINT_EVERY passos (para a análise)
 """
 import csv
 import os
 import random
+import sys
 
 import numpy as np
 import torch
@@ -34,7 +36,7 @@ TARGET_UPDATE = 500
 EPS_START, EPS_END = 1.0, 0.05
 EPS_DECAY_STEPS = 30_000    # ε cai linearmente de EPS_START a EPS_END nesses passos
 EVAL_EVERY = 50             # episódios entre avaliações (sem exploração)
-SEED = 0
+CHECKPOINT_EVERY = 10_000
 
 
 def epsilon_at(step):
@@ -52,25 +54,35 @@ def play_greedy(agent, env):
     return total, info
 
 
-def main():
-    random.seed(SEED); np.random.seed(SEED); torch.manual_seed(SEED)
+def kind_of(env, action):
+    if action == 0:
+        return "start"
+    return "upgrade" if action >= env.upgrade_offset else "place"
+
+
+def main(seed=0):
+    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
     os.makedirs("runs", exist_ok=True)
+    tag = "" if seed == 0 else f"_seed{seed}"
 
     env, eval_env = BloonsEnv(), BloonsEnv()
     agent = Agent(env.observation_space.shape[0], env.action_space.n, LR, GAMMA)
     buffer = ReplayBuffer(BUFFER_SIZE)
     print(f"estado: {env.observation_space.shape[0]} valores | ações: {env.action_space.n} "
-          f"({env.T} torres x {env.K} posições + iniciar wave)")
+          f"(iniciar wave + {env.T} torres x {env.K} posições + 3 caminhos x {env.K} evoluções)")
 
-    log = open("runs/log.csv", "w", newline="")
+    log = open(f"runs/log{tag}.csv", "w", newline="")
     writer = csv.writer(log)
-    writer.writerow(["episode", "step", "reward", "lives", "waves", "won", "epsilon"])
+    writer.writerow(["episode", "step", "reward", "lives", "waves", "won", "epsilon",
+                     "n_place", "n_upgrade", "n_start", "cash", "loss"])
+    agent.save(f"runs/dqn_step0{tag}.pt")
 
     step, episode, best = 0, 0, -np.inf
     while step < TOTAL_STEPS:
-        obs, info = env.reset()
+        obs, info = env.reset(seed=seed if episode == 0 else None)
         mask = env.valid_action_mask()
         total, done = 0.0, False
+        counts, losses = {"place": 0, "upgrade": 0, "start": 0}, []
 
         while not done:
             eps = epsilon_at(step)
@@ -81,31 +93,36 @@ def main():
             obs, mask = next_obs, next_mask
             total += reward
             step += 1
+            counts[kind_of(env, action)] += 1
 
             if step >= LEARNING_STARTS and step % TRAIN_EVERY == 0:    # 4
-                agent.learn(buffer.sample(BATCH_SIZE))
+                losses.append(agent.learn(buffer.sample(BATCH_SIZE)))
             if step % TARGET_UPDATE == 0:                               # 5
                 agent.sync_target()
+            if step % CHECKPOINT_EVERY == 0:
+                agent.save(f"runs/dqn_step{step}{tag}.pt")
 
         episode += 1
         writer.writerow([episode, step, round(total, 4), info["lives"], info["wave"],
-                         int(info["won"]), round(eps, 3)])
+                         int(info["won"]), round(eps, 3), counts["place"], counts["upgrade"],
+                         counts["start"], info["cash"],
+                         round(float(np.mean(losses)), 6) if losses else ""])
 
         if episode % EVAL_EVERY == 0:
             score, ev = play_greedy(agent, eval_env)
             if score > best:
                 best = score
-                agent.save("runs/dqn_best.pt")
+                agent.save(f"runs/dqn_best{tag}.pt")
             print(f"ep {episode:5d} | passo {step:6d} | ε {eps:.2f} | avaliação: "
                   f"recompensa {score:+.3f}, vidas {ev['lives']:3d}, "
                   f"{'venceu' if ev['won'] else 'perdeu na wave ' + str(ev['wave'])}"
                   f"{'  <- melhor' if score == best else ''}")
             log.flush()
 
-    agent.save("runs/dqn_final.pt")
+    agent.save(f"runs/dqn_final{tag}.pt")
     log.close()
-    print("Treino concluído: runs/dqn_best.pt, runs/dqn_final.pt, runs/log.csv")
+    print(f"Treino concluído: runs/dqn_best{tag}.pt, runs/dqn_final{tag}.pt, runs/log{tag}.csv")
 
 
 if __name__ == "__main__":
-    main()
+    main(seed=int(sys.argv[1]) if len(sys.argv) > 1 else 0)
